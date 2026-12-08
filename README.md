@@ -92,6 +92,11 @@ docker run -d --name postgres \
   -c 'dynamic_library_path=$libdir:/extensions/pg_cron/lib' \
   -c shared_preload_libraries=pg_cron \
   -c cron.database_name=postgres
+```
+
+Once the server accepts connections:
+
+```sh
 docker exec postgres psql -U postgres -c 'CREATE EXTENSION pg_cron'
 ```
 

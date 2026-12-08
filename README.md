@@ -27,55 +27,17 @@ Images are built and tested on every pull request, and pushed from `main`.
 
 ## pg_cron with CloudNativePG
 
-CloudNativePG 1.27 or later, PostgreSQL 18 or later, and a Kubernetes cluster
-with image volumes are required.
+Add the image to the Cluster's `.spec.postgresql.extensions`, as
+CloudNativePG's image volume extensions page shows (CloudNativePG 1.27 or
+later, PostgreSQL 18 or later). Then set:
 
-```yaml
-apiVersion: postgresql.cnpg.io/v1
-kind: Cluster
-metadata:
-  name: example
-spec:
-  imageName: ghcr.io/cloudnative-pg/postgresql:18-minimal-trixie
-  instances: 1
-  storage:
-    size: 1Gi
-  postgresql:
-    shared_preload_libraries:
-      - pg_cron
-    parameters:
-      cron.database_name: app
-      cron.use_background_workers: "on"
-    extensions:
-      - name: pg_cron
-        image:
-          reference: ghcr.io/nnaka2992/pg-cron:1.6.8-18-trixie
-```
-
-- `cron.database_name` names the one database where pg_cron keeps its jobs.
-  `CREATE EXTENSION pg_cron` succeeds only in that database; jobs for other
+- `shared_preload_libraries`: `pg_cron`.
+- `cron.database_name`: the one database where pg_cron keeps its jobs.
+  `CREATE EXTENSION pg_cron` succeeds only in that database. Jobs for other
   databases are scheduled from it with `cron.schedule_in_database`.
-- `cron.use_background_workers` runs jobs in background workers. By default
-  pg_cron connects to `localhost` instead, and CloudNativePG's `pg_hba.conf`
-  asks that connection for a password. Each running job takes one of
-  `max_worker_processes`.
-
-Then create the extension in that database, for example with a `Database`
-resource:
-
-```yaml
-apiVersion: postgresql.cnpg.io/v1
-kind: Database
-metadata:
-  name: example-app
-spec:
-  name: app
-  owner: app
-  cluster:
-    name: example
-  extensions:
-    - name: pg_cron
-```
+- `cron.use_background_workers`: `"on"`. By default pg_cron connects to
+  `localhost`, and CloudNativePG's `pg_hba.conf` asks that connection for a
+  password. Each running job takes one of `max_worker_processes`.
 
 ## pg_cron with Docker
 

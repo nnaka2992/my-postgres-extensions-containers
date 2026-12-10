@@ -1,0 +1,150 @@
+name: pg-bigm
+
+# A pull request builds the image (pg-bigm/Dockerfile) and runs the smoke
+# test. A push to main does the same, then pushes the image to
+# ghcr.io/<owner>/pg-bigm.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push cancels a branch's run, but not main's: main's runs queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pg-bigm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The image is pushed with its own login; the token is not left in .git/config.
+          persist-credentials: false
+      # The tags, CloudNativePG's <extension version>-<PostgreSQL major>-<distro>
+      # and an immutable one with the hash of the build context in place of
+      # CloudNativePG's timestamp; and the base image, which the smoke test
+      # runs the extension in.
+      - id: tag
+        run: |
+          f="pg-bigm/Dockerfile"
+          base=$(sed -n 's/^FROM \([^ ]*\) AS builder$/\1/p' "$f")
+          version=$(sed -n 's/^ARG PG_BIGM_VERSION=\(.*\)$/\1/p' "$f")
+          pg=$(sed -n 's/^FROM [^ ]*postgres:\([0-9]*\)\..*/\1/p' "$f")
+          distro=$(sed -n 's/^FROM [^ ]*postgres:[0-9.]*-\([a-z]*\)@.*/\1/p' "$f")
+          if [ -z "$base" ] || [ -z "$version" ] || [ -z "$pg" ] || [ -z "$distro" ]; then
+            echo "cannot read the base, versions or distribution from $f" >&2
+            exit 1
+          fi
+          hash=$(find pg-bigm -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pg-bigm"
+          {
+            echo "base=$base"
+            echo "rolling=$image:$version-$pg-$distro"
+            echo "immutable=$image:$version-$hash-$pg-$distro"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          IMAGE: ${{ steps.tag.outputs.immutable }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE" pg-bigm
+      # The base image with the extension image mounted, as the README runs
+      # it: CREATE EXTENSION, then a LIKE search on Japanese text must use a
+      # gin_bigm_ops index and find the one matching row.
+      - name: Smoke test
+        env:
+          IMAGE: ${{ steps.tag.outputs.immutable }}
+          BASE: ${{ steps.tag.outputs.base }}
+        run: |
+          name=pg-bigm-smoke
+          trap 'docker logs "$name"; docker rm -f "$name" > /dev/null' EXIT
+          docker run -d --name "$name" \
+            --mount "type=image,source=$IMAGE,target=/extensions/pg_bigm" \
+            -e POSTGRES_PASSWORD=postgres \
+            "$BASE" \
+            -c "extension_control_path=\$system:/extensions/pg_bigm/share" \
+            -c "dynamic_library_path=\$libdir:/extensions/pg_bigm/lib"
+          # pg_bigm must come from the mount, not the base image.
+          docker exec "$name" sh -c '! ls /usr/lib/postgresql/*/lib/pg_bigm.so 2> /dev/null'
+          # Over TCP: the entrypoint's first server, which runs initdb's
+          # scripts, listens only on the socket.
+          for _ in $(seq 60); do
+            docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres && break
+            sleep 1
+          done
+          # One statement per call; no sequential scans, so a plan that can
+          # use the index does.
+          sql() { docker exec -e PGOPTIONS='-c enable_seqscan=off' "$name" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -tA -c "$1"; }
+          sql 'CREATE EXTENSION pg_bigm'
+          sql 'CREATE TABLE smoke (doc text)'
+          sql "INSERT INTO smoke SELECT 'row ' || i FROM generate_series(1, 1000) AS i"
+          sql "INSERT INTO smoke VALUES ('PostgreSQLの全文検索'), ('pg_bigmは2-gramで検索する')"
+          sql 'CREATE INDEX smoke_doc ON smoke USING gin (doc gin_bigm_ops)'
+          sql 'ANALYZE smoke'
+          query="SELECT doc FROM smoke WHERE doc LIKE likequery('全文検索')"
+          plan=$(sql "EXPLAIN $query")
+          printf '%s\n' "$plan"
+          if ! grep -q 'Bitmap Index Scan on smoke_doc' <<< "$plan"; then
+            echo "the query does not use the gin_bigm_ops index" >&2
+            exit 1
+          fi
+          rows=$(sql "$query")
+          printf '%s\n' "$rows"
+          if [ "$rows" != 'PostgreSQLの全文検索' ]; then
+            echo "expected the one row with 全文検索" >&2
+            exit 1
+          fi
+      - if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The immutable tag is pushed only when no image has it, so it never
+      # moves; the rolling tag then points at it.
+      - if: github.event_name == 'push'
+        name: Push
+        env:
+          IMMUTABLE: ${{ steps.tag.outputs.immutable }}
+          ROLLING: ${{ steps.tag.outputs.rolling }}
+        run: |
+          # Only "not found" means push it: on any other error (auth, the
+          # registry), stop rather than push over the tag.
+          if out=$(docker manifest inspect "$IMMUTABLE" 2>&1); then
+            echo "$IMMUTABLE exists; not pushed again"
+          elif printf '%s' "$out" | grep -q -i -E 'no such manifest|manifest unknown|not found'; then
+            docker push "$IMMUTABLE"
+          else
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
+          # A copy of the manifest, not a new index: the same digest.
+          docker buildx imagetools create --prefer-index=false --tag "$ROLLING" "$IMMUTABLE"
+      # From the registry: the digest to pin.
+      - if: github.event_name == 'push'
+        name: Digest
+        env:
+          IMMUTABLE: ${{ steps.tag.outputs.immutable }}
+          ROLLING: ${{ steps.tag.outputs.rolling }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMMUTABLE" --format '{{.Manifest.Digest}}')
+          rolling=$(docker buildx imagetools inspect "$ROLLING" --format '{{.Manifest.Digest}}')
+          if [ "$digest" != "$rolling" ]; then
+            echo "$ROLLING is $rolling, not $digest" >&2
+            exit 1
+          fi
+          echo "- \`$IMMUTABLE\`, \`$ROLLING\`: \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"

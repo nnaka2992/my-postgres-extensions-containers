@@ -33,7 +33,7 @@ jobs:
           # The image is pushed with its own login; the token is not left in .git/config.
           persist-credentials: false
       # The tags, CloudNativePG's <extension version>-<PostgreSQL major>-<distro>
-      # and an immutable one with the hash of the build context in place of
+      # and an immutable one with the hash of the build files (not the README) in place of
       # CloudNativePG's timestamp; and the base image, which the smoke test
       # runs the extension in.
       - id: tag
@@ -47,7 +47,7 @@ jobs:
             echo "cannot read the base, versions or distribution from $f" >&2
             exit 1
           fi
-          hash=$(find pg-bigm -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          hash=$(find pg-bigm -type f ! -name README.md -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pg-bigm"
           {
             echo "base=$base"

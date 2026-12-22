@@ -1,0 +1,147 @@
+name: timescaledb
+
+# A pull request builds the image (timescaledb/Dockerfile) and runs the smoke
+# test. A push to main does the same, then pushes the image to
+# ghcr.io/<owner>/timescaledb.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push cancels a branch's run, but not main's: main's runs queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  timescaledb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The image is pushed with its own login; the token is not left in .git/config.
+          persist-credentials: false
+      # The tags, CloudNativePG's <extension version>-<PostgreSQL major>-<distro>
+      # and an immutable one with the hash of the build files (not the README) in place of
+      # CloudNativePG's timestamp; and the base image, which the smoke test
+      # runs the extension in.
+      - id: tag
+        run: |
+          f="timescaledb/Dockerfile"
+          base=$(sed -n 's/^FROM \([^ ]*\) AS builder$/\1/p' "$f")
+          version=$(sed -n 's/^ARG TIMESCALEDB_VERSION=\(.*\)$/\1/p' "$f")
+          pg=$(sed -n 's/^FROM [^ ]*postgres:\([0-9]*\)\..*/\1/p' "$f")
+          distro=$(sed -n 's/^FROM [^ ]*postgres:[0-9.]*-\([a-z]*\)@.*/\1/p' "$f")
+          if [ -z "$base" ] || [ -z "$version" ] || [ -z "$pg" ] || [ -z "$distro" ]; then
+            echo "cannot read the base, versions or distribution from $f" >&2
+            exit 1
+          fi
+          hash=$(find timescaledb -type f ! -name README.md -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/timescaledb"
+          {
+            echo "base=$base"
+            echo "rolling=$image:$version-$pg-$distro"
+            echo "immutable=$image:$version-$hash-$pg-$distro"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          IMAGE: ${{ steps.tag.outputs.immutable }}
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE" timescaledb
+      # The base image with the extension image mounted, as the README runs
+      # it: CREATE EXTENSION, then the features the Apache edition refuses, a
+      # continuous aggregate and the columnstore, must work.
+      - name: Smoke test
+        env:
+          IMAGE: ${{ steps.tag.outputs.immutable }}
+          BASE: ${{ steps.tag.outputs.base }}
+        run: |
+          name=timescaledb-smoke
+          trap 'docker logs "$name"; docker rm -f "$name" > /dev/null' EXIT
+          docker run -d --name "$name" \
+            --mount "type=image,source=$IMAGE,target=/extensions/timescaledb" \
+            -e POSTGRES_PASSWORD=postgres \
+            "$BASE" \
+            -c "extension_control_path=\$system:/extensions/timescaledb/share" \
+            -c "dynamic_library_path=\$libdir:/extensions/timescaledb/lib" \
+            -c shared_preload_libraries=timescaledb \
+            -c timescaledb.telemetry_level=off
+          # timescaledb must come from the mount, not the base image.
+          docker exec "$name" sh -c '! ls /usr/lib/postgresql/*/lib/timescaledb*.so 2> /dev/null'
+          # Over TCP: the entrypoint's first server, which runs initdb's
+          # scripts, listens only on the socket.
+          for _ in $(seq 60); do
+            docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres && break
+            sleep 1
+          done
+          sql() { docker exec "$name" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -qtA -c "$1"; }
+          sql 'CREATE EXTENSION timescaledb'
+          sql 'CREATE TABLE smoke (at timestamptz NOT NULL, sensor int, value float8)'
+          sql "SELECT create_hypertable('smoke', by_range('at', INTERVAL '1 day'))"
+          sql "INSERT INTO smoke SELECT '2026-01-01Z'::timestamptz + i * INTERVAL '1 minute', i % 4, i FROM generate_series(0, 2879) AS i"
+          sql "CREATE MATERIALIZED VIEW smoke_hourly WITH (timescaledb.continuous) AS SELECT time_bucket('1 hour', at) AS hour, sensor, avg(value) FROM smoke GROUP BY 1, 2 WITH NO DATA"
+          sql "CALL refresh_continuous_aggregate('smoke_hourly', NULL, NULL)"
+          buckets=$(sql 'SELECT count(*) FROM smoke_hourly')
+          sql "ALTER TABLE smoke SET (timescaledb.enable_columnstore, timescaledb.segmentby = 'sensor')"
+          sql "SELECT compress_chunk(c) FROM show_chunks('smoke') AS c"
+          compressed=$(sql "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'smoke' AND is_compressed")
+          rows=$(sql 'SELECT count(*) FROM smoke')
+          echo "buckets=$buckets compressed=$compressed rows=$rows"
+          if [ "$buckets" != 192 ] || [ "$compressed" != 2 ] || [ "$rows" != 2880 ]; then
+            echo "expected 192 buckets, 2 compressed chunks and 2880 rows" >&2
+            exit 1
+          fi
+      - if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The immutable tag is pushed only when no image has it, so it never
+      # moves; the rolling tag then points at it.
+      - if: github.event_name == 'push'
+        name: Push
+        env:
+          IMMUTABLE: ${{ steps.tag.outputs.immutable }}
+          ROLLING: ${{ steps.tag.outputs.rolling }}
+        run: |
+          # Only "not found" means push it: on any other error (auth, the
+          # registry), stop rather than push over the tag.
+          if out=$(docker manifest inspect "$IMMUTABLE" 2>&1); then
+            echo "$IMMUTABLE exists; not pushed again"
+          elif printf '%s' "$out" | grep -q -i -E 'no such manifest|manifest unknown|not found'; then
+            docker push "$IMMUTABLE"
+          else
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
+          # A copy of the manifest, not a new index: the same digest.
+          docker buildx imagetools create --prefer-index=false --tag "$ROLLING" "$IMMUTABLE"
+      # From the registry: the digest to pin.
+      - if: github.event_name == 'push'
+        name: Digest
+        env:
+          IMMUTABLE: ${{ steps.tag.outputs.immutable }}
+          ROLLING: ${{ steps.tag.outputs.rolling }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMMUTABLE" --format '{{.Manifest.Digest}}')
+          rolling=$(docker buildx imagetools inspect "$ROLLING" --format '{{.Manifest.Digest}}')
+          if [ "$digest" != "$rolling" ]; then
+            echo "$ROLLING is $rolling, not $digest" >&2
+            exit 1
+          fi
+          echo "- \`$IMMUTABLE\`, \`$ROLLING\`: \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"

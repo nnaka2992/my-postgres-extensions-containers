@@ -14,6 +14,9 @@ CloudNativePG and Docker.
 | :--- | :--- | :--- | :--- |
 | `ghcr.io/nnaka2992/pg-cron` ([`pg-cron/`](pg-cron)) | [pg_cron](https://github.com/citusdata/pg_cron) 1.6.8, from the PGDG apt repository | 18 | Debian trixie |
 | `ghcr.io/nnaka2992/pg-bigm` ([`pg-bigm/`](pg-bigm)) | [pg_bigm](https://github.com/pgbigm/pg_bigm) 1.2-20261118, built from source | 18 | Debian trixie |
+| `ghcr.io/nnaka2992/pg-textsearch` ([`pg-textsearch/`](pg-textsearch)) | [pg_textsearch](https://github.com/timescale/pg_textsearch) 1.6.1, from the PGDG apt repository | 18 | Debian trixie |
+| `ghcr.io/nnaka2992/pgmq` ([`pgmq/`](pgmq)) | [pgmq](https://github.com/pgmq/pgmq) 1.13.2, from the upstream release | 18 | Debian trixie |
+| `ghcr.io/nnaka2992/timescaledb` ([`timescaledb/`](timescaledb)) | [TimescaleDB](https://github.com/timescale/timescaledb) 2.32.3 with its [Timescale-licensed](timescaledb#license) features, from Timescale's apt repository | 18 | Debian trixie |
 
 ## Tags
 

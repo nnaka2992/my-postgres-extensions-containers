@@ -124,7 +124,14 @@ jobs:
           if out=$(docker manifest inspect "$IMMUTABLE" 2>&1); then
             echo "$IMMUTABLE exists; not pushed again"
           elif printf '%s' "$out" | grep -q -i -E 'no such manifest|manifest unknown|not found'; then
-            docker push "$IMMUTABLE"
+            # ghcr.io has answered "unknown blob" after taking this image's
+            # layers, which are larger than the other images'. The next try
+            # finds the layers already there.
+            for try in 1 2 3; do
+              docker push "$IMMUTABLE" && break
+              [ "$try" -lt 3 ] || exit 1
+              sleep 5
+            done
           else
             printf '%s\n' "$out" >&2
             exit 1
